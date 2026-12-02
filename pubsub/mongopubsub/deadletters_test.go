@@ -262,6 +262,57 @@ func TestDeleteDeadLetters_InvalidID(t *testing.T) {
 	}
 }
 
+func TestDeleteDeadLettersUntil(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDatabase(t)
+	if _, err := newSubscription(ctx, db, "topic", "sub", &SubscriptionOptions{AckDeadline: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+
+	if last, err := LastDeadLetterTime(ctx, db, "topic", "sub"); err != nil || !last.IsZero() {
+		t.Fatalf("LastDeadLetterTime without dead letters = %v, %v, want the zero time", last, err)
+	}
+
+	// Two dead letters moved in the same batch, then a later one, e.g. moved
+	// while a tool asked whether to delete the first two.
+	first := time.Now().Add(-time.Minute).UTC().Truncate(time.Millisecond)
+	later := first.Add(30 * time.Second)
+	insert := func(times ...time.Time) {
+		t.Helper()
+		docs := make([]any, len(times))
+		for i, dt := range times {
+			docs[i] = deadLetterDoc{ID: bson.NewObjectID(), Version: messageVersion, Body: []byte("m"), DeadLetterTime: dt}
+		}
+		if _, err := db.Collection(deadLetterCollectionName("topic", "sub")).InsertMany(ctx, docs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(first, first)
+
+	until, err := LastDeadLetterTime(ctx, db, "topic", "sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !until.Equal(first) {
+		t.Fatalf("LastDeadLetterTime = %v, want %v", until, first)
+	}
+	if n, err := CountDeadLettersUntil(ctx, db, "topic", "sub", until); err != nil || n != 2 {
+		t.Fatalf("CountDeadLettersUntil = %d, %v, want 2", n, err)
+	}
+
+	insert(later)
+	if n, err := DeleteDeadLettersUntil(ctx, db, "topic", "sub", until); err != nil || n != 2 {
+		t.Fatalf("DeleteDeadLettersUntil = %d, %v, want 2", n, err)
+	}
+	letters, err := ListDeadLetters(ctx, db, "topic", "sub", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(letters) != 1 || !letters[0].DeadLetterTime.Equal(later) {
+		t.Errorf("dead letters after DeleteDeadLettersUntil = %+v, want only the later one", letters)
+	}
+}
+
 func TestDeleteSubscription_DropsTheDeadLetters(t *testing.T) {
 	ctx := context.Background()
 	db := newTestDatabase(t)

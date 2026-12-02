@@ -2,6 +2,7 @@ package mongopubsub
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -156,6 +157,36 @@ func CountDeadLetters(ctx context.Context, db *mongo.Database, topicName, subNam
 	return n, nil
 }
 
+// LastDeadLetterTime returns when the newest dead letter of the subscription
+// subName of the topic topicName in db was moved to the dead letters, or the zero
+// time when it has none. With CountDeadLettersUntil and DeleteDeadLettersUntil,
+// it lets a tool delete the dead letters it counted, but not those moved after.
+func LastDeadLetterTime(ctx context.Context, db *mongo.Database, topicName, subName string) (time.Time, error) {
+	var d deadLetterDoc
+	opts := options.FindOne().
+		SetSort(bson.D{{Key: "deadLetterTime", Value: -1}}).
+		SetProjection(bson.D{{Key: "deadLetterTime", Value: 1}})
+	err := primary(db, deadLetterCollectionName(topicName, subName)).FindOne(ctx, bson.D{}, opts).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("finding the last dead letter of the subscription %s: %w", subscriptionID(topicName, subName), err)
+	}
+	return d.DeadLetterTime, nil
+}
+
+// CountDeadLettersUntil returns the number of dead letters of the subscription
+// subName of the topic topicName in db moved to the dead letters at or before
+// until.
+func CountDeadLettersUntil(ctx context.Context, db *mongo.Database, topicName, subName string, until time.Time) (int64, error) {
+	n, err := primary(db, deadLetterCollectionName(topicName, subName)).CountDocuments(ctx, untilFilter(until))
+	if err != nil {
+		return 0, fmt.Errorf("counting the dead letters of the subscription %s: %w", subscriptionID(topicName, subName), err)
+	}
+	return n, nil
+}
+
 // ReplayDeadLetters moves the dead letters ids (all of them when ids is empty)
 // of the subscription subName of the topic topicName in db back into the
 // subscription, to be delivered again, as if they had just been published: their
@@ -169,7 +200,11 @@ func ReplayDeadLetters(ctx context.Context, db *mongo.Database, topicName, subNa
 	if !registered {
 		return 0, fmt.Errorf("replaying the dead letters of the subscription %s: %w", subscriptionID(topicName, subName), errNotExist)
 	}
-	return moveDeadLetters(ctx, db, topicName, subName, ids, func(ctx context.Context, docs []deadLetterDoc) error {
+	filter, err := idsFilter(topicName, subName, ids)
+	if err != nil {
+		return 0, err
+	}
+	return moveDeadLetters(ctx, db, topicName, subName, filter, func(ctx context.Context, docs []deadLetterDoc) error {
 		now := time.Now()
 		msgs := make([]any, len(docs))
 		for i, d := range docs {
@@ -184,26 +219,49 @@ func ReplayDeadLetters(ctx context.Context, db *mongo.Database, topicName, subNa
 // empty) of the subscription subName of the topic topicName in db. It returns
 // how many it deleted.
 func DeleteDeadLetters(ctx context.Context, db *mongo.Database, topicName, subName string, ids []string) (int, error) {
-	return moveDeadLetters(ctx, db, topicName, subName, ids, nil)
+	filter, err := idsFilter(topicName, subName, ids)
+	if err != nil {
+		return 0, err
+	}
+	return moveDeadLetters(ctx, db, topicName, subName, filter, nil)
 }
 
-// moveDeadLetters removes the dead letters ids (all of them when ids is empty)
-// by batches, each in a transaction which first calls move, when it isn't nil,
-// with the dead letters of the batch.
-func moveDeadLetters(ctx context.Context, db *mongo.Database, topicName, subName string, ids []string, move func(context.Context, []deadLetterDoc) error) (int, error) {
-	subID := subscriptionID(topicName, subName)
-	filter := bson.D{}
-	if len(ids) > 0 {
-		oids := make(bson.A, len(ids))
-		for i, id := range ids {
-			oid, err := bson.ObjectIDFromHex(id)
-			if err != nil {
-				return 0, fmt.Errorf("invalid ID %q of a dead letter of the subscription %s: %w", id, subID, err)
-			}
-			oids[i] = oid
-		}
-		filter = bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: oids}}}}
+// DeleteDeadLettersUntil deletes the dead letters of the subscription subName
+// of the topic topicName in db moved to the dead letters at or before until,
+// e.g. the LastDeadLetterTime when they were counted. It returns how many it
+// deleted.
+func DeleteDeadLettersUntil(ctx context.Context, db *mongo.Database, topicName, subName string, until time.Time) (int, error) {
+	return moveDeadLetters(ctx, db, topicName, subName, untilFilter(until), nil)
+}
+
+// idsFilter returns the filter of the dead letters ids of the subscription
+// subName of the topic topicName, or of all of them when ids is empty.
+func idsFilter(topicName, subName string, ids []string) (bson.D, error) {
+	if len(ids) == 0 {
+		return bson.D{}, nil
 	}
+	oids := make(bson.A, len(ids))
+	for i, id := range ids {
+		oid, err := bson.ObjectIDFromHex(id)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ID %q of a dead letter of the subscription %s: %w", id, subscriptionID(topicName, subName), err)
+		}
+		oids[i] = oid
+	}
+	return bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: oids}}}}, nil
+}
+
+// untilFilter returns the filter of the dead letters moved to the dead letters
+// at or before until.
+func untilFilter(until time.Time) bson.D {
+	return bson.D{{Key: "deadLetterTime", Value: bson.D{{Key: "$lte", Value: until}}}}
+}
+
+// moveDeadLetters removes the dead letters matching filter by batches, each in
+// a transaction which first calls move, when it isn't nil, with the dead
+// letters of the batch.
+func moveDeadLetters(ctx context.Context, db *mongo.Database, topicName, subName string, filter bson.D, move func(context.Context, []deadLetterDoc) error) (int, error) {
+	subID := subscriptionID(topicName, subName)
 	deadLetters := primary(db, deadLetterCollectionName(topicName, subName))
 	session, err := db.Client().StartSession()
 	if err != nil {
