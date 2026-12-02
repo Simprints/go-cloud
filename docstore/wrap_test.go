@@ -40,7 +40,11 @@ func TestWrapCollection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer coll.Close()
+	defer func() {
+		if err := coll.Close(); err != nil {
+			t.Errorf("failed to close: %v", err)
+		}
+	}()
 
 	counting := &countingCollection{}
 	wrapped := docstore.WrapCollection(coll, func(d driver.Collection) driver.Collection {
