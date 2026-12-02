@@ -335,14 +335,12 @@ type Subscription struct {
 
 // ListSubscriptions returns the subscriptions registered in db, sorted by topic
 // and name.
+// It counts the messages and dead letters of each subscription: use
+// ListSubscriptionNames or SubscriptionExists when only the names matter.
 func ListSubscriptions(ctx context.Context, db *mongo.Database) ([]Subscription, error) {
-	cursor, err := primary(db, subscriptionsCollection).Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
+	registrations, err := listRegistrations(ctx, db)
 	if err != nil {
-		return nil, fmt.Errorf("listing the subscriptions: %w", err)
-	}
-	var registrations []subscriptionRegistration
-	if err := cursor.All(ctx, &registrations); err != nil {
-		return nil, fmt.Errorf("listing the subscriptions: %w", err)
+		return nil, err
 	}
 	subs := make([]Subscription, len(registrations))
 	for i, r := range registrations {
@@ -358,6 +356,45 @@ func ListSubscriptions(ctx context.Context, db *mongo.Database) ([]Subscription,
 		subs[i] = Subscription{Topic: r.Topic, Name: name, CreatedAt: r.CreatedAt, Messages: messages, DeadLetters: deadLetters}
 	}
 	return subs, nil
+}
+
+// ListSubscriptionNames returns the subscriptions registered in db, as
+// topic/subscription, sorted, without counting their messages and dead letters.
+func ListSubscriptionNames(ctx context.Context, db *mongo.Database) ([]string, error) {
+	registrations, err := listRegistrations(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(registrations))
+	for i, r := range registrations {
+		names[i] = r.ID
+	}
+	return names, nil
+}
+
+// SubscriptionExists reports whether the subscription subName of the topic
+// topicName is registered in db.
+func SubscriptionExists(ctx context.Context, db *mongo.Database, topicName, subName string) (bool, error) {
+	id := subscriptionID(topicName, subName)
+	n, err := primary(db, subscriptionsCollection).CountDocuments(ctx, bson.D{{Key: "_id", Value: id}}, options.Count().SetLimit(1))
+	if err != nil {
+		return false, fmt.Errorf("finding the subscription %s: %w", id, err)
+	}
+	return n > 0, nil
+}
+
+// listRegistrations returns the registrations of the subscriptions of db,
+// sorted by ID.
+func listRegistrations(ctx context.Context, db *mongo.Database) ([]subscriptionRegistration, error) {
+	cursor, err := primary(db, subscriptionsCollection).Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
+	if err != nil {
+		return nil, fmt.Errorf("listing the subscriptions: %w", err)
+	}
+	var registrations []subscriptionRegistration
+	if err := cursor.All(ctx, &registrations); err != nil {
+		return nil, fmt.Errorf("listing the subscriptions: %w", err)
+	}
+	return registrations, nil
 }
 
 func isNamespaceExists(err error) bool {

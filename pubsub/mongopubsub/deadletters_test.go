@@ -339,4 +339,27 @@ func TestListSubscriptions(t *testing.T) {
 	if want := []string{"another/c:0:0", "topic/a:1:1", "topic/b:1:0"}; !slices.Equal(got, want) {
 		t.Errorf("ListSubscriptions = %v, want %v", got, want)
 	}
+
+	names, err := ListSubscriptionNames(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"another/c", "topic/a", "topic/b"}; !slices.Equal(names, want) {
+		t.Errorf("ListSubscriptionNames = %v, want %v", names, want)
+	}
+
+	for sub, want := range map[[2]string]bool{
+		{"topic", "a"}:   true,
+		{"another", "c"}: true,
+		{"topic", "c"}:   false,
+		{"missing", "a"}: false,
+	} {
+		got, err := SubscriptionExists(ctx, db, sub[0], sub[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("SubscriptionExists(%s/%s) = %v, want %v", sub[0], sub[1], got, want)
+		}
+	}
 }

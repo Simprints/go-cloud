@@ -162,13 +162,12 @@ func CountDeadLetters(ctx context.Context, db *mongo.Database, topicName, subNam
 // retention starts again, and they count their deliveries from zero. It returns
 // how many it replayed. The subscription must be registered.
 func ReplayDeadLetters(ctx context.Context, db *mongo.Database, topicName, subName string, ids []string) (int, error) {
-	id := subscriptionID(topicName, subName)
-	registered, err := primary(db, subscriptionsCollection).CountDocuments(ctx, bson.D{{Key: "_id", Value: id}})
+	registered, err := SubscriptionExists(ctx, db, topicName, subName)
 	if err != nil {
-		return 0, fmt.Errorf("finding the subscription %s: %w", id, err)
+		return 0, err
 	}
-	if registered == 0 {
-		return 0, fmt.Errorf("replaying the dead letters of the subscription %s: %w", id, errNotExist)
+	if !registered {
+		return 0, fmt.Errorf("replaying the dead letters of the subscription %s: %w", subscriptionID(topicName, subName), errNotExist)
 	}
 	return moveDeadLetters(ctx, db, topicName, subName, ids, func(ctx context.Context, docs []deadLetterDoc) error {
 		now := time.Now()
