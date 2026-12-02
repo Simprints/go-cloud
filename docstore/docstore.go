@@ -103,6 +103,14 @@ func SetIgnoreUnknownFields(ignore bool) {
 	driver.SetIgnoreUnknownFields(ignore)
 }
 
+// WrapCollection returns a new Collection whose driver is wrap applied to the
+// driver of c, e.g. to intercept the actions and queries of c in a test. The
+// new Collection shares the documents of c, and closing either closes the
+// driver of c.
+func WrapCollection(c *Collection, wrap func(driver.Collection) driver.Collection) *Collection {
+	return newCollection(wrap(c.driver))
+}
+
 // DefaultRevisionField is the default name of the document field used for document revision
 // information, to implement optimistic locking.
 // See the Revisions section of the package documentation.
