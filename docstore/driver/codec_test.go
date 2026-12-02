@@ -580,6 +580,26 @@ func TestDecodeErrors(t *testing.T) {
 	}
 }
 
+func TestDecodeIgnoreUnknownFields(t *testing.T) {
+	SetIgnoreUnknownFields(true)
+	t.Cleanup(func() { SetIgnoreUnknownFields(false) })
+
+	var got MyStruct
+	in := map[string]any{"A": int64(1), "removed": "old value", "Rename": int64(2)}
+	if err := Decode(reflect.ValueOf(&got).Elem(), &testDecoder{val: in}); err != nil {
+		t.Fatalf("Decode with an unknown field: %v", err)
+	}
+	if got.A != 1 || got.Rename != 2 {
+		t.Errorf("got A=%d, Rename=%d, want 1 and 2: the known fields must still be decoded", got.A, got.Rename)
+	}
+
+	SetIgnoreUnknownFields(false)
+	err := Decode(reflect.ValueOf(&MyStruct{}).Elem(), &testDecoder{val: in})
+	if e, ok := err.(*gcerr.Error); !ok || e.Code != gcerr.InvalidArgument {
+		t.Errorf("Decode with an unknown field after resetting: got %v, want an InvalidArgument error", err)
+	}
+}
+
 func TestDecodeFail(t *testing.T) {
 	// Verify that failure to decode a value results in an error.
 	for _, in := range []any{

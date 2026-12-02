@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"sync/atomic"
 
 	"gocloud.dev/docstore/internal/fields"
 	"gocloud.dev/internal/gcerr"
@@ -670,6 +671,18 @@ func unstringifyMapKey(key string, keyType reflect.Type) (reflect.Value, error) 
 	}
 }
 
+// ignoreUnknownFields is whether decoding a document into a struct ignores the
+// fields the struct doesn't have: see SetIgnoreUnknownFields.
+var ignoreUnknownFields atomic.Bool
+
+// SetIgnoreUnknownFields sets whether decoding a document into a struct ignores
+// the fields the struct doesn't have, rather than failing with an
+// InvalidArgument error (the default), for every driver of the process.
+// Applications call docstore.SetIgnoreUnknownFields.
+func SetIgnoreUnknownFields(ignore bool) {
+	ignoreUnknownFields.Store(ignore)
+}
+
 func decodeStruct(v reflect.Value, d Decoder) error {
 	fs, err := fieldCache.Fields(v.Type())
 	if err != nil {
@@ -686,6 +699,9 @@ func decodeStruct(v reflect.Value, d Decoder) error {
 			f = fs.MatchFold(key)
 		}
 		if f == nil {
+			if ignoreUnknownFields.Load() {
+				return true
+			}
 			err = gcerr.Newf(gcerr.InvalidArgument, nil, "no field matching %q in %s", key, v.Type())
 			return false
 		}

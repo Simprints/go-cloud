@@ -89,6 +89,20 @@ func newCollection(d driver.Collection) *Collection {
 	return c
 }
 
+// SetIgnoreUnknownFields sets whether decoding a document into a struct ignores
+// the stored fields the struct doesn't have, rather than failing with an
+// InvalidArgument error (the default). For example, a field removed from a
+// struct can then stay in the documents written before, without a migration,
+// and a program can read the documents written by a newer version of itself.
+//
+// It applies to every collection of the process, whatever its driver, so it is
+// meant to be set once at startup, before any collection is used. A field that
+// was renamed, or whose type changed, is silently ignored too: the documents
+// written before still need to be migrated.
+func SetIgnoreUnknownFields(ignore bool) {
+	driver.SetIgnoreUnknownFields(ignore)
+}
+
 // DefaultRevisionField is the default name of the document field used for document revision
 // information, to implement optimistic locking.
 // See the Revisions section of the package documentation.

@@ -109,6 +109,41 @@ func TestUpdateEncodesValues(t *testing.T) {
 	}
 }
 
+// TestIgnoreUnknownFields checks that docstore.SetIgnoreUnknownFields applies
+// to the documents a driver decodes: a stored field the struct doesn't have
+// fails the Get, unless it is set.
+func TestIgnoreUnknownFields(t *testing.T) {
+	ctx := context.Background()
+	dc, err := newCollection(drivertest.KeyField, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll := docstore.NewCollection(dc)
+	defer closeWithErrorCheck(t, coll)
+	if err := coll.Put(ctx, docmap{drivertest.KeyField: "k", "kept": "a", "removed": "b"}); err != nil {
+		t.Fatal(err)
+	}
+	type doc struct {
+		Name             string `docstore:"name"`
+		Kept             string `docstore:"kept"`
+		DocstoreRevision any
+	}
+
+	if err := coll.Get(ctx, &doc{Name: "k"}); err == nil {
+		t.Error("Get with a stored field the struct doesn't have: got no error by default")
+	}
+
+	docstore.SetIgnoreUnknownFields(true)
+	t.Cleanup(func() { docstore.SetIgnoreUnknownFields(false) })
+	got := doc{Name: "k"}
+	if err := coll.Get(ctx, &got); err != nil {
+		t.Fatalf("Get with a stored field the struct doesn't have, ignored: %v", err)
+	}
+	if got.Kept != "a" {
+		t.Errorf("got kept %q, want %q", got.Kept, "a")
+	}
+}
+
 func TestUpdateAtomic(t *testing.T) {
 	// Check that update is atomic.
 	ctx := context.Background()
