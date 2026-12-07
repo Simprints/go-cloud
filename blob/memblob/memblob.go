@@ -24,7 +24,14 @@
 //
 // # As
 //
-// memblob does not support any types for As.
+// memblob exposes the following types for As:
+//   - Reader: Generation
+//   - Attributes: Generation
+//   - WriterOptions.BeforeWrite: *WriteConditions
+//
+// A write can be made conditional on the generation of the blob read, to fail
+// with gcerrors.FailedPrecondition when the blob was written or deleted since:
+// set WriteConditions.GenerationMatch from WriterOptions.BeforeWrite.
 package memblob // import "gocloud.dev/blob/memblob"
 
 import (
@@ -89,9 +96,23 @@ type Options struct {
 	NoMD5 bool
 }
 
+// Generation identifies a version of a blob: each write of a blob, including
+// a Copy, gives it a new generation.
+type Generation int64
+
+// WriteConditions are the preconditions of a write, set from
+// WriterOptions.BeforeWrite.
+type WriteConditions struct {
+	// GenerationMatch, when not zero, makes the write fail with
+	// gcerrors.FailedPrecondition unless the blob exists and its current
+	// version is this generation.
+	GenerationMatch Generation
+}
+
 type blobEntry struct {
 	Content    []byte
 	Attributes *driver.Attributes
+	Generation Generation
 }
 
 type bucket struct {
@@ -99,6 +120,24 @@ type bucket struct {
 
 	mu    sync.Mutex
 	blobs map[string]*blobEntry
+	// generation is the last generation given to a blob.
+	generation Generation
+}
+
+// newGeneration returns a new generation, and sets the attributes to expose
+// it. It must be called with b.mu held.
+func (b *bucket) newGeneration(attrs *driver.Attributes) Generation {
+	b.generation++
+	gen := b.generation
+	attrs.AsFunc = func(i any) bool {
+		p, ok := i.(*Generation)
+		if !ok {
+			return false
+		}
+		*p = gen
+		return true
+	}
+	return gen
 }
 
 // openBucket creates a driver.Bucket backed by memory.
@@ -256,7 +295,8 @@ func (b *bucket) NewRangeReader(ctx context.Context, key string, offset, length 
 		ior = io.LimitReader(r, length)
 	}
 	return &reader{
-		r: ior,
+		r:          ior,
+		generation: entry.Generation,
 		attrs: driver.ReaderAttributes{
 			ContentType: entry.Attributes.ContentType,
 			ModTime:     entry.Attributes.ModTime,
@@ -266,8 +306,9 @@ func (b *bucket) NewRangeReader(ctx context.Context, key string, offset, length 
 }
 
 type reader struct {
-	r     io.Reader
-	attrs driver.ReaderAttributes
+	r          io.Reader
+	generation Generation
+	attrs      driver.ReaderAttributes
 }
 
 func (r *reader) Read(p []byte) (int, error) {
@@ -290,7 +331,14 @@ func (r *reader) Attributes() *driver.ReaderAttributes {
 	return &r.attrs
 }
 
-func (r *reader) As(i any) bool { return false }
+func (r *reader) As(i any) bool {
+	p, ok := i.(*Generation)
+	if !ok {
+		return false
+	}
+	*p = r.generation
+	return true
+}
 
 // NewTypedWriter implements driver.NewTypedWriter.
 func (b *bucket) NewTypedWriter(ctx context.Context, key, contentType string, opts *driver.WriterOptions) (driver.Writer, error) {
@@ -300,8 +348,17 @@ func (b *bucket) NewTypedWriter(ctx context.Context, key, contentType string, op
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	var conditions WriteConditions
 	if opts.BeforeWrite != nil {
-		if err := opts.BeforeWrite(func(any) bool { return false }); err != nil {
+		asFunc := func(i any) bool {
+			p, ok := i.(**WriteConditions)
+			if !ok {
+				return false
+			}
+			*p = &conditions
+			return true
+		}
+		if err := opts.BeforeWrite(asFunc); err != nil {
 			return nil, err
 		}
 	}
@@ -321,6 +378,7 @@ func (b *bucket) NewTypedWriter(ctx context.Context, key, contentType string, op
 		opts:        opts,
 		md5hash:     md5hash,
 		ifNotExist:  opts.IfNotExist,
+		conditions:  conditions,
 	}, nil
 }
 
@@ -336,6 +394,7 @@ type writer struct {
 	// not for verification. May be null if disabled via Options.NoMD5.
 	md5hash    hash.Hash
 	ifNotExist bool
+	conditions WriteConditions
 }
 
 func (w *writer) Write(p []byte) (n int, err error) {
@@ -385,13 +444,19 @@ func (w *writer) Close() error {
 	}
 	w.b.mu.Lock()
 	defer w.b.mu.Unlock()
-	if prev := w.b.blobs[w.key]; prev != nil {
+	prev := w.b.blobs[w.key]
+	if gen := w.conditions.GenerationMatch; gen != 0 && (prev == nil || prev.Generation != gen) {
+		err := fmt.Errorf("the blob of key %q isn't at generation %d", w.key, gen)
+		return gcerr.New(gcerrors.FailedPrecondition, err, 1, "GenerationMatch precondition failed")
+	}
+	if prev != nil {
 		if w.ifNotExist {
 			err := fmt.Errorf("a blob already exists for key %q", w.key)
 			return gcerr.New(gcerrors.FailedPrecondition, err, 1, "IfNotExist precondition failed")
 		}
 		entry.Attributes.CreateTime = prev.Attributes.CreateTime
 	}
+	entry.Generation = w.b.newGeneration(entry.Attributes)
 	w.b.blobs[w.key] = entry
 	return nil
 }
@@ -423,6 +488,7 @@ func (b *bucket) Copy(ctx context.Context, dstKey, srcKey string, opts *driver.C
 	b.blobs[dstKey] = &blobEntry{
 		Content:    v.Content,
 		Attributes: &dstAttrs,
+		Generation: b.newGeneration(&dstAttrs),
 	}
 	return nil
 }

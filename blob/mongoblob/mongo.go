@@ -1,3 +1,63 @@
+// Package mongoblob provides a blob implementation that stores the blobs in a GridFS bucket of MongoDB. Use
+// OpenBucket to construct a *blob.Bucket.
+//
+// MongoDB must be a replica set: the writes and the deletions commit in transactions.
+//
+// # Versions
+//
+// Each write of a blob stores a new GridFS file, hidden from the reads until the write commits. The write commits in
+// a transaction, which makes its file the current version of the blob and marks the previous versions deleted; their
+// chunks and file documents are deleted after the transaction. The transactions of the writes and deletions of a key
+// all update its document in the "<bucket>.keys" collection, so that two of them on the same key conflict: MongoDB
+// aborts one, which is retried on the versions the other committed.
+//
+// A write interrupted between the upload of its file and its commit (e.g. by a crash) leaves its file pending. The
+// pending files of a key older than an hour, well above the time a commit can take, are deleted by the next write or
+// deletion of the key.
+//
+// # Conditional writes
+//
+// The generation of a blob identifies its current version (see Generation). A write can be made conditional on it,
+// to rewrite a blob only if it didn't change since it was read: the write fails with gcerrors.FailedPrecondition,
+// leaving the blob as it is, when the blob was written or deleted in between. The check and the write are atomic: of
+// concurrent writes conditional on the same generation, one succeeds and the others fail. WriterOptions.IfNotExist is
+// atomic in the same way.
+//
+//	r, err := bucket.NewReader(ctx, key, nil)
+//	if err != nil {
+//		return err
+//	}
+//	var gen mongoblob.Generation
+//	if !r.As(&gen) {
+//		return errors.New("not a mongoblob reader")
+//	}
+//	content, err := io.ReadAll(r)
+//	_ = r.Close()
+//	if err != nil {
+//		return err
+//	}
+//	err = bucket.WriteAll(ctx, key, update(content), &blob.WriterOptions{
+//		BeforeWrite: func(as func(any) bool) error {
+//			var conds *mongoblob.WriteConditions
+//			if !as(&conds) {
+//				return errors.New("not a mongoblob writer")
+//			}
+//			conds.GenerationMatch = gen
+//			return nil
+//		},
+//	})
+//	if gcerrors.Code(err) == gcerrors.FailedPrecondition {
+//		// The blob was written or deleted since it was read.
+//	}
+//
+// # As
+//
+// mongoblob exposes the following types for As:
+//   - Bucket: *mongo.GridFSBucket
+//   - Error: mongo.CommandError, mongo.BulkWriteError, mongo.BulkWriteException
+//   - Reader: Generation
+//   - Attributes: Generation
+//   - WriterOptions.BeforeWrite: *WriteConditions
 package mongoblob
 
 import (
@@ -45,8 +105,55 @@ func Dial(uri string) (*mongo.Client, error) {
 	return client, nil
 }
 
+// Generation identifies a version of a blob: the ID of the GridFS file holding it. Each write of a blob stores a new
+// file, so the generation changes with each write, also when a deleted blob is written again. Reader.As and
+// Attributes.As return the generation of the version read.
+type Generation bson.ObjectID
+
+// String returns the hexadecimal form of the generation.
+func (g Generation) String() string {
+	return bson.ObjectID(g).Hex()
+}
+
+// WriteConditions are the preconditions of a write, set from WriterOptions.BeforeWrite (see the package
+// documentation).
+type WriteConditions struct {
+	// GenerationMatch, when not zero, makes the write fail with gcerrors.FailedPrecondition unless the blob exists and
+	// its current version is this generation.
+	GenerationMatch Generation
+}
+
+const (
+	// statePending marks the file of a write that hasn't committed: the reads ignore it, and collectGarbage deletes it
+	// once older than pendingMaxAge.
+	statePending = "pending"
+	// stateDeleted marks the file of a version superseded by a write or deleted: the reads ignore it, and its chunks
+	// and document are deleted after the transaction (see bucket.collectGarbage).
+	stateDeleted = "deleted"
+)
+
+// currentVersion is the condition on the files of the current versions of the blobs: neither pending nor deleted.
+var currentVersion = bson.E{Key: "metadata.state", Value: bson.D{{Key: "$exists", Value: false}}}
+
+// pendingMaxAge is the age, from its upload date, after which a pending file is a leftover of an interrupted write,
+// which collectGarbage deletes. The upload date is set when the upload ends, just before the commit: an hour is well
+// above the time the commit transaction can take (WithTransaction gives up after 120 s).
+const pendingMaxAge = time.Hour
+
+// garbageTimeout is the time given to delete the files of a key marked deleted.
+const garbageTimeout = 30 * time.Second
+
+// namespaceExists is the code of the error of creating a collection that exists.
+const namespaceExists = 48
+
 type bucket struct {
 	bucket *mongo.GridFSBucket
+	// keys holds a document per key, updated by the transactions of the writes and deletions of the key so that they
+	// conflict (see the package documentation).
+	keys *mongo.Collection
+	// keysCreated is set once keys is known to exist: it is created outside the transactions, as concurrent
+	// transactions creating it implicitly could fail.
+	keysCreated atomic.Bool
 
 	// firstUploadMu serialises the uploads until one has started (firstUploadDone): the first upload of a
 	// mongo.GridFSBucket creates its indexes and then sets a field of the bucket without synchronisation
@@ -74,7 +181,9 @@ func (b *bucket) startUpload(start func() error) error {
 }
 
 func newBucket(b *mongo.GridFSBucket) *bucket {
-	return &bucket{bucket: b}
+	files := b.GetFilesCollection()
+	name := strings.TrimSuffix(files.Name(), ".files")
+	return &bucket{bucket: b, keys: files.Database().Collection(name + ".keys")}
 }
 
 // OpenBucket opens a MongoDB bucket for use with Blob.
@@ -164,10 +273,9 @@ func (b *bucket) ListPaged(ctx context.Context, opts *driver.ListOptions) (*driv
 	if len(opts.PageToken) > 0 {
 		nameConditions = append(nameConditions, bson.E{Key: "$gt", Value: string(opts.PageToken)})
 	}
-	// An empty filter rather than a nil one, which the driver can't marshal.
-	filter := bson.D{}
+	filter := bson.D{currentVersion}
 	if len(nameConditions) > 0 {
-		filter = bson.D{{Key: "filename", Value: nameConditions}}
+		filter = append(filter, bson.E{Key: "filename", Value: nameConditions})
 	}
 	findOptions := options.GridFSFind().SetSort(bson.D{{Key: "filename", Value: 1}, {Key: "uploadDate", Value: -1}}).SetLimit(pageSize)
 	cursor, err := b.bucket.Find(ctx, filter, findOptions)
@@ -278,8 +386,9 @@ func (b *bucket) NewRangeReader(ctx context.Context, key string, offset, length 
 		ior = io.LimitReader(d, length)
 	}
 	return &reader{
-		r:   ior,
-		raw: d,
+		r:          ior,
+		raw:        d,
+		generation: Generation(docs[0].ID),
 		attrs: driver.ReaderAttributes{
 			ContentType: docs[0].Metadata.ContentType,
 			ModTime:     docs[0].Metadata.ModTime,
@@ -289,9 +398,10 @@ func (b *bucket) NewRangeReader(ctx context.Context, key string, offset, length 
 }
 
 type reader struct {
-	r     io.Reader
-	raw   *mongo.GridFSDownloadStream
-	attrs driver.ReaderAttributes
+	r          io.Reader
+	raw        *mongo.GridFSDownloadStream
+	generation Generation
+	attrs      driver.ReaderAttributes
 }
 
 func (r *reader) Read(p []byte) (int, error) {
@@ -306,11 +416,33 @@ func (r *reader) Attributes() *driver.ReaderAttributes {
 	return &r.attrs
 }
 
-func (r *reader) As(any) bool { return false }
+// As implements driver.Reader.As: it sets a *Generation to the generation of the version read.
+func (r *reader) As(i any) bool {
+	p, ok := i.(*Generation)
+	if !ok {
+		return false
+	}
+	*p = r.generation
+	return true
+}
 
 func (b *bucket) NewTypedWriter(ctx context.Context, key, contentType string, opts *driver.WriterOptions) (driver.Writer, error) {
 	if key == "" {
 		return nil, errors.New("invalid key (empty string)")
+	}
+	var conditions WriteConditions
+	if opts.BeforeWrite != nil {
+		asFunc := func(i any) bool {
+			p, ok := i.(**WriteConditions)
+			if !ok {
+				return false
+			}
+			*p = &conditions
+			return true
+		}
+		if err := opts.BeforeWrite(asFunc); err != nil {
+			return nil, err
+		}
 	}
 	docs, err := b.getDocuments(ctx, key)
 	if err != nil {
@@ -339,10 +471,12 @@ func (b *bucket) NewTypedWriter(ctx context.Context, key, contentType string, op
 		CreateTime:         createTime,
 		ModTime:            now,
 		ETag:               fmt.Sprintf("\"%d\"", now.UnixNano()),
+		State:              statePending,
 	}
+	fileID := bson.NewObjectID()
 	var stream *mongo.GridFSUploadStream
 	err = b.startUpload(func() (err error) {
-		stream, err = b.bucket.OpenUploadStream(ctx, key, options.GridFSUpload().SetMetadata(attrs))
+		stream, err = b.bucket.OpenUploadStreamWithID(ctx, fileID, key, options.GridFSUpload().SetMetadata(attrs))
 		return err
 	})
 	if err != nil {
@@ -351,19 +485,25 @@ func (b *bucket) NewTypedWriter(ctx context.Context, key, contentType string, op
 	return &writer{
 		b:            b,
 		w:            stream,
+		fileID:       fileID,
 		existingDocs: docs,
 		ctx:          ctx,
 		ifNotExist:   opts.IfNotExist,
+		conditions:   conditions,
 		key:          key,
 	}, nil
 }
 
 type writer struct {
-	w            *mongo.GridFSUploadStream
+	w      *mongo.GridFSUploadStream
+	fileID bson.ObjectID
+	// existingDocs are the current versions when the writer was opened, to fail early on the preconditions: the
+	// commit checks them again.
 	existingDocs []gridFSFile
 	b            *bucket
 	ctx          context.Context
 	ifNotExist   bool
+	conditions   WriteConditions
 	key          string
 	// writeErr is the first error of Write: the upload stream doesn't roll back a failed flush, so closing it would
 	// store a blob missing a part of its content.
@@ -371,7 +511,7 @@ type writer struct {
 }
 
 func (w *writer) Write(p []byte) (n int, err error) {
-	if err := w.checkIfNotExist(); err != nil {
+	if err := w.checkConditions(w.existingDocs); err != nil {
 		return 0, err
 	}
 	if w.writeErr != nil {
@@ -384,19 +524,25 @@ func (w *writer) Write(p []byte) (n int, err error) {
 	return n, err
 }
 
-// checkIfNotExist returns a FailedPrecondition error when the write must only create the blob, and it already exists.
-func (w *writer) checkIfNotExist() error {
-	if w.ifNotExist && len(w.existingDocs) > 0 {
+// checkConditions returns a FailedPrecondition error when the current versions of the blob, newest first, don't meet
+// the preconditions of the write: IfNotExist and WriteConditions.GenerationMatch.
+func (w *writer) checkConditions(docs []gridFSFile) error {
+	if w.ifNotExist && len(docs) > 0 {
 		err := fmt.Errorf("a blob already exists for key %q", w.key)
 		return gcerr.New(gcerrors.FailedPrecondition, err, 1, "IfNotExist precondition failed")
+	}
+	gen := w.conditions.GenerationMatch
+	if !bson.ObjectID(gen).IsZero() && (len(docs) == 0 || docs[0].ID != bson.ObjectID(gen)) {
+		err := fmt.Errorf("the blob of key %q isn't at generation %v", w.key, gen)
+		return gcerr.New(gcerrors.FailedPrecondition, err, 1, "GenerationMatch precondition failed")
 	}
 	return nil
 }
 
 func (w *writer) Close() error {
-	// The precondition is checked again here, as Close is called even after Write failed on it, or without any Write
-	// for an empty blob: closing the stream would then store an empty blob, and delete the existing one.
-	if err := w.checkIfNotExist(); err != nil {
+	// The preconditions are checked here too, as Close is called even after Write failed on them, or without any Write
+	// for an empty blob: there is no need to store a file the commit would refuse.
+	if err := w.checkConditions(w.existingDocs); err != nil {
 		_ = w.w.Abort()
 		return err
 	}
@@ -412,20 +558,16 @@ func (w *writer) Close() error {
 		w.abort()
 		return w.writeErr
 	}
-	// The chunks aren't deleted when closing the stream fails (e.g. a deadline reached while inserting the file
-	// document): the file may have been stored all the same, and deleting its chunks would corrupt it.
+	// Closing the stream inserts the file document, pending: the reads ignore it until the commit.
 	if err := w.w.Close(); err != nil {
+		w.b.discard(w.ctx, w.key, w.fileID)
 		return err
 	}
-	for _, doc := range w.existingDocs {
-		// The previous versions are deleted as Delete does, chunks first: an interrupted deletion keeps the document of
-		// the previous version, which reads ignore (they take the newest document) and the next Delete deletes, rather
-		// than leaving its chunks without a file.
-		if err := w.b.deleteFile(w.ctx, doc.ID); err != nil {
-			// We ignore the error as the file has been correctly written
-			log.Printf("failed to delete old blob with id %v: %v", doc.ID, err)
-		}
+	if err := w.b.commit(w.ctx, w.key, w.fileID, w.checkConditions); err != nil {
+		w.b.discard(w.ctx, w.key, w.fileID)
+		return err
 	}
+	w.b.collectGarbage(w.ctx, w.key)
 	return nil
 }
 
@@ -440,7 +582,7 @@ func (w *writer) abort() {
 	_ = w.w.Abort()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), abortTimeout)
 	defer cancel()
-	if _, err := w.b.bucket.GetChunksCollection().DeleteMany(ctx, bson.D{{Key: "files_id", Value: w.w.FileID}}); err != nil {
+	if _, err := w.b.bucket.GetChunksCollection().DeleteMany(ctx, bson.D{{Key: "files_id", Value: w.fileID}}); err != nil {
 		log.Printf("failed to delete the chunks of the aborted upload of blob %q: %v", w.key, err)
 	}
 }
@@ -460,10 +602,20 @@ func (b *bucket) Copy(ctx context.Context, dstKey, srcKey string, _ *driver.Copy
 	attrs := docs[0].Metadata
 	attrs.CreateTime = time.Now()
 	attrs.ModTime = time.Now()
-	return b.startUpload(func() error {
-		_, err := b.bucket.UploadFromStream(ctx, dstKey, d, options.GridFSUpload().SetMetadata(attrs))
-		return err
+	attrs.State = statePending
+	fileID := bson.NewObjectID()
+	err = b.startUpload(func() error {
+		return b.bucket.UploadFromStreamWithID(ctx, fileID, dstKey, d, options.GridFSUpload().SetMetadata(attrs))
 	})
+	if err == nil {
+		err = b.commit(ctx, dstKey, fileID, nil)
+	}
+	if err != nil {
+		b.discard(ctx, dstKey, fileID)
+		return err
+	}
+	b.collectGarbage(ctx, dstKey)
+	return nil
 }
 
 func (b *bucket) Delete(ctx context.Context, key string, opts *driver.DeleteOptions) error {
@@ -479,19 +631,179 @@ func (b *bucket) Delete(ctx context.Context, key string, opts *driver.DeleteOpti
 		return err
 	}
 	if len(docs) == 0 {
+		// The files of an interrupted deletion are deleted when it is retried.
+		b.collectGarbage(ctx, key)
 		return errNotFound
 	}
+	// The chunks are deleted before the file documents are marked deleted: a deletion interrupted before they are all
+	// deleted (e.g. by a transient error) keeps the blob, so that a retry finds it and deletes it.
 	for _, doc := range docs {
-		if err := b.deleteFile(ctx, doc.ID); err != nil {
+		if _, err := b.bucket.GetChunksCollection().DeleteMany(ctx, bson.D{{Key: "files_id", Value: doc.ID}}); err != nil {
 			return err
 		}
 	}
+	// The transaction marks deleted the current versions it reads, including one a write committed since docs were
+	// read, whose chunks collectGarbage deletes.
+	err = b.inTransaction(ctx, func(ctx context.Context) error {
+		if _, err := b.keys.DeleteOne(ctx, bson.D{{Key: "_id", Value: key}}); err != nil {
+			return err
+		}
+		docs, err := b.getDocuments(ctx, key)
+		if err != nil {
+			return err
+		}
+		return b.markDeleted(ctx, docs)
+	})
+	if err != nil {
+		return err
+	}
+	b.collectGarbage(ctx, key)
 	return nil
 }
 
-// deleteFile deletes the chunks of the GridFS file, then its document. GridFSBucket.Delete deletes the document
-// first: a deletion interrupted before its chunks are deleted (e.g. by a transient error) would leave them without a
-// file, and a retry would find no blob to delete. Deleting the document last keeps the blob, so that a retry deletes it.
+// commit makes the pending file of a write the current version of its blob, if check (when not nil) accepts the
+// current versions, newest first, and marks these deleted. The transaction updates the document of the key in the keys
+// collection: two writes of the key conflict, and MongoDB retries the one that loses with the versions the other
+// committed, so that check and the update are atomic.
+func (b *bucket) commit(ctx context.Context, key string, fileID bson.ObjectID, check func([]gridFSFile) error) error {
+	if err := b.createKeys(ctx); err != nil {
+		return err
+	}
+	return b.inTransaction(ctx, func(ctx context.Context) error {
+		update := bson.D{{Key: "$inc", Value: bson.D{{Key: "writes", Value: 1}}}}
+		if _, err := b.keys.UpdateOne(ctx, bson.D{{Key: "_id", Value: key}}, update, options.UpdateOne().SetUpsert(true)); err != nil {
+			return err
+		}
+		docs, err := b.getDocuments(ctx, key)
+		if err != nil {
+			return err
+		}
+		if check != nil {
+			if err := check(docs); err != nil {
+				return err
+			}
+		}
+		filter := bson.D{{Key: "_id", Value: fileID}, {Key: "metadata.state", Value: statePending}}
+		update = bson.D{{Key: "$unset", Value: bson.D{{Key: "metadata.state", Value: ""}}}}
+		res, err := b.bucket.GetFilesCollection().UpdateOne(ctx, filter, update)
+		if err != nil {
+			return err
+		}
+		if res.MatchedCount == 0 {
+			return fmt.Errorf("the file %v of the write of blob %q was discarded", fileID.Hex(), key)
+		}
+		return b.markDeleted(ctx, docs)
+	})
+}
+
+// createKeys creates the keys collection if it doesn't exist, outside the transactions: the concurrent first commits
+// of a bucket would otherwise all create it implicitly, in their transactions.
+func (b *bucket) createKeys(ctx context.Context) error {
+	if b.keysCreated.Load() {
+		return nil
+	}
+	err := b.keys.Database().CreateCollection(ctx, b.keys.Name())
+	var cmdErr mongo.CommandError
+	if err != nil && !(errors.As(err, &cmdErr) && cmdErr.Code == namespaceExists) {
+		return err
+	}
+	b.keysCreated.Store(true)
+	return nil
+}
+
+// markDeleted marks the files deleted, for collectGarbage.
+func (b *bucket) markDeleted(ctx context.Context, docs []gridFSFile) error {
+	if len(docs) == 0 {
+		return nil
+	}
+	ids := make(bson.A, 0, len(docs))
+	for _, doc := range docs {
+		ids = append(ids, doc.ID)
+	}
+	filter := bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: ids}}}}
+	update := bson.D{{Key: "$set", Value: bson.D{{Key: "metadata.state", Value: stateDeleted}}}}
+	_, err := b.bucket.GetFilesCollection().UpdateMany(ctx, filter, update)
+	return err
+}
+
+// inTransaction runs fn in a transaction, retried while it conflicts with another one.
+func (b *bucket) inTransaction(ctx context.Context, fn func(ctx context.Context) error) error {
+	sess, err := b.keys.Database().Client().StartSession()
+	if err != nil {
+		return err
+	}
+	defer sess.EndSession(context.WithoutCancel(ctx))
+	_, err = sess.WithTransaction(ctx, func(ctx context.Context) (any, error) {
+		return nil, fn(ctx)
+	})
+	return err
+}
+
+// discard deletes the file of a write that failed to commit, logging the errors.
+func (b *bucket) discard(ctx context.Context, key string, fileID bson.ObjectID) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	defer cancel()
+	if err := b.deletePending(ctx, fileID); err != nil {
+		log.Printf("failed to delete the file of the failed write of blob %q: %v", key, err)
+	}
+}
+
+// deletePending deletes a pending file. The file document is only deleted while pending, which it stays unless the
+// commit succeeded (e.g. it failed on a network error after the commit): a commit is then refused on the deleted
+// document. The chunks are deleted when no document is left for them.
+func (b *bucket) deletePending(ctx context.Context, fileID bson.ObjectID) error {
+	files := b.bucket.GetFilesCollection()
+	if _, err := files.DeleteOne(ctx, bson.D{{Key: "_id", Value: fileID}, {Key: "metadata.state", Value: statePending}}); err != nil {
+		return err
+	}
+	n, err := files.CountDocuments(ctx, bson.D{{Key: "_id", Value: fileID}})
+	if err != nil || n > 0 {
+		return err
+	}
+	_, err = b.bucket.GetChunksCollection().DeleteMany(ctx, bson.D{{Key: "files_id", Value: fileID}})
+	return err
+}
+
+// collectGarbage deletes the files of the key marked deleted: the versions superseded by a write or deleted, including
+// those of an interrupted call. It also deletes the pending files older than pendingMaxAge, left by interrupted writes.
+// It runs with a context that isn't cancelled, as the caller's may be once the commit returned. It only logs the
+// errors: the next write or deletion of the key deletes the files left.
+func (b *bucket) collectGarbage(ctx context.Context, key string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), garbageTimeout)
+	defer cancel()
+	filter := bson.D{
+		{Key: "filename", Value: key},
+		{Key: "$or", Value: bson.A{
+			bson.D{{Key: "metadata.state", Value: stateDeleted}},
+			bson.D{
+				{Key: "metadata.state", Value: statePending},
+				{Key: "uploadDate", Value: bson.D{{Key: "$lt", Value: time.Now().Add(-pendingMaxAge)}}},
+			},
+		}},
+	}
+	cursor, err := b.bucket.Find(ctx, filter)
+	if err != nil {
+		log.Printf("failed to find the deleted versions of blob %q: %v", key, err)
+		return
+	}
+	var files []gridFSFile
+	if err := cursor.All(ctx, &files); err != nil {
+		log.Printf("failed to find the deleted versions of blob %q: %v", key, err)
+		return
+	}
+	for _, f := range files {
+		deleteFile := b.deleteFile
+		if f.Metadata.State == statePending {
+			deleteFile = b.deletePending
+		}
+		if err := deleteFile(ctx, f.ID); err != nil {
+			log.Printf("failed to delete the file %v (%s) of blob %q: %v", f.ID.Hex(), f.Metadata.State, key, err)
+		}
+	}
+}
+
+// deleteFile deletes the chunks of the GridFS file, then its document, so that an interrupted deletion leaves no chunks
+// without a document, to find them again.
 func (b *bucket) deleteFile(ctx context.Context, id bson.ObjectID) error {
 	if _, err := b.bucket.GetChunksCollection().DeleteMany(ctx, bson.D{{Key: "files_id", Value: id}}); err != nil {
 		return err
@@ -500,9 +812,10 @@ func (b *bucket) deleteFile(ctx context.Context, id bson.ObjectID) error {
 	return err
 }
 
-// getDocuments returns all the mongo documents for the specified keys order by upload date descending
+// getDocuments returns the files of the current versions of the blob, newest first: several when an older driver
+// didn't delete the previous versions.
 func (b *bucket) getDocuments(ctx context.Context, key string) ([]gridFSFile, error) {
-	cursor, err := b.bucket.Find(ctx, bson.D{{Key: "filename", Value: key}})
+	cursor, err := b.bucket.Find(ctx, bson.D{{Key: "filename", Value: key}, currentVersion})
 	if err != nil {
 		return nil, err
 	}
@@ -537,6 +850,14 @@ func (f gridFSFile) driverAttributes() *driver.Attributes {
 		md[escape.HexUnescape(k)] = v
 	}
 	return &driver.Attributes{
+		AsFunc: func(i any) bool {
+			p, ok := i.(*Generation)
+			if !ok {
+				return false
+			}
+			*p = Generation(f.ID)
+			return true
+		},
 		CacheControl:       f.Metadata.CacheControl,
 		ContentDisposition: f.Metadata.ContentDisposition,
 		ContentEncoding:    f.Metadata.ContentEncoding,
@@ -560,4 +881,6 @@ type attributes struct {
 	CreateTime         time.Time         `bson:"createTime"`
 	ModTime            time.Time         `bson:"modTime"`
 	ETag               string            `bson:"eTag"`
+	// State is statePending or stateDeleted, and empty for the current version of a blob.
+	State string `bson:"state,omitempty"`
 }
