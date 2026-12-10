@@ -39,7 +39,8 @@
 //
 // A subscription keeps accumulating messages as long as it is registered, even
 // if nothing receives from it anymore: delete the subscriptions that are no
-// longer used with DeleteSubscription.
+// longer used with DeleteSubscription. SubscriptionBacklog and CountDeadLetters
+// tell how many messages a subscription has, e.g. to monitor it.
 //
 // # URLs
 //
@@ -381,6 +382,55 @@ func SubscriptionExists(ctx context.Context, db *mongo.Database, topicName, subN
 		return false, fmt.Errorf("finding the subscription %s: %w", id, err)
 	}
 	return n > 0, nil
+}
+
+// Backlog is the backlog of a subscription: its messages not acked yet.
+type Backlog struct {
+	// Messages is an estimate of the number of messages of the subscription
+	// not acked yet, including those locked by a receiver and those waiting for
+	// their next delivery after a nack, but not its dead letters.
+	Messages int64
+	// OldestPublishTime is when the oldest of these messages was published (or
+	// replayed from the dead letters), or the zero time when there is none.
+	OldestPublishTime time.Time
+}
+
+// SubscriptionBacklog returns the backlog of the subscription subName of the
+// topic topicName in db, like the num_undelivered_messages and
+// oldest_unacked_message_age metrics of a Google Cloud Pub/Sub subscription,
+// e.g. to monitor it. It's cheap on a large backlog: the number of messages is
+// read from the metadata of the collection of the subscription, as an estimate
+// (see ListSubscriptions), and the oldest message is found through an index.
+// The estimate can drift after an unclean shutdown of MongoDB, until the
+// collection is validated; it is 0 whenever the subscription has no message,
+// and at least 1 whenever it has one.
+// The number of messages and the oldest message are read separately, so they
+// can briefly disagree on a busy subscription.
+//
+// The retention of the subscription isn't stored, but is an option of the
+// processes receiving from it: the backlog includes the messages past their
+// retention not moved to the dead letters yet, which only happens while
+// something receives from the subscription. A subscription that isn't
+// registered has an empty backlog.
+func SubscriptionBacklog(ctx context.Context, db *mongo.Database, topicName, subName string) (Backlog, error) {
+	coll := primary(db, subscriptionCollectionName(topicName, subName))
+	n, err := coll.EstimatedDocumentCount(ctx)
+	if err != nil {
+		return Backlog{}, fmt.Errorf("counting the messages of the subscription %s: %w", subscriptionID(topicName, subName), err)
+	}
+	var oldest message
+	opts := options.FindOne().
+		SetSort(bson.D{{Key: "publishTime", Value: 1}}).
+		SetProjection(bson.D{{Key: "publishTime", Value: 1}})
+	err = coll.FindOne(ctx, bson.D{}, opts).Decode(&oldest)
+	// Unlike the estimate, finding a message or none is exact.
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return Backlog{}, nil
+	}
+	if err != nil {
+		return Backlog{}, fmt.Errorf("finding the oldest message of the subscription %s: %w", subscriptionID(topicName, subName), err)
+	}
+	return Backlog{Messages: max(n, 1), OldestPublishTime: oldest.PublishTime}, nil
 }
 
 // listRegistrations returns the registrations of the subscriptions of db,

@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"gocloud.dev/pubsub"
 	"gocloud.dev/pubsub/driver"
 )
@@ -412,5 +414,106 @@ func TestListSubscriptions(t *testing.T) {
 		if got != want {
 			t.Errorf("SubscriptionExists(%s/%s) = %v, want %v", sub[0], sub[1], got, want)
 		}
+	}
+}
+
+// TestSubscriptionBacklog checks that the backlog of a subscription counts its
+// messages not acked yet, locked or not, but not its dead letters nor the
+// messages of another subscription, and finds the oldest of them.
+func TestSubscriptionBacklog(t *testing.T) {
+	ctx := context.Background()
+	db := newTestDatabase(t)
+	// Nacked messages stay locked an hour by the backoff, waiting for their next delivery.
+	s, err := newSubscription(ctx, db, "topic", "sub", &SubscriptionOptions{AckDeadline: time.Hour, MinBackoff: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := newSubscription(ctx, db, "topic", "other", &SubscriptionOptions{AckDeadline: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBacklog := func(step string, wantMessages int64, wantOldest time.Time) {
+		t.Helper()
+		got, err := SubscriptionBacklog(ctx, db, "topic", "sub")
+		if err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if got.Messages != wantMessages || !got.OldestPublishTime.Equal(wantOldest) {
+			t.Errorf("%s: SubscriptionBacklog = %d messages, the oldest published at %v, want %d, %v", step, got.Messages, got.OldestPublishTime, wantMessages, wantOldest)
+		}
+	}
+	checkBacklog("empty subscription", 0, time.Time{})
+
+	// The oldest message isn't the first one inserted. The dead letter and the
+	// message of the other subscription are older than all of them.
+	t0 := time.Now().Add(-10 * time.Minute).UTC().Truncate(time.Millisecond)
+	insert := func(coll *mongo.Collection, body string, publishTime time.Time) {
+		t.Helper()
+		if _, err := coll.InsertOne(ctx, message{ID: bson.NewObjectID(), Version: messageVersion, Body: []byte(body), PublishTime: publishTime}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(s.subscription, "a", t0.Add(time.Minute))
+	insert(s.subscription, "oldest", t0)
+	insert(s.subscription, "c", t0.Add(2*time.Minute))
+	insert(other.subscription, "other", t0.Add(-2*time.Hour))
+	if _, err := s.deadLetters.InsertOne(ctx, deadLetterDoc{ID: bson.NewObjectID(), Version: messageVersion, Body: []byte("dead"), PublishTime: t0.Add(-time.Hour), DeadLetterTime: t0}); err != nil {
+		t.Fatal(err)
+	}
+	topic, err := OpenTopic(db, "topic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = topic.Shutdown(ctx) }()
+	if err := topic.Send(ctx, &pubsub.Message{Body: []byte("d")}); err != nil {
+		t.Fatal(err)
+	}
+	checkBacklog("published", 4, t0)
+
+	// The receiver keeps all of them locked.
+	received := map[string]*driver.Message{}
+	for range 4 {
+		m := receiveOne(ctx, t, s)
+		received[string(m.Body)] = m
+	}
+	checkBacklog("locked", 4, t0)
+
+	if err := s.SendAcks(ctx, []driver.AckID{received["oldest"].AckID, received["a"].AckID}); err != nil {
+		t.Fatal(err)
+	}
+	checkBacklog("acked", 2, t0.Add(2*time.Minute))
+
+	if err := s.SendNacks(ctx, []driver.AckID{received["c"].AckID}); err != nil {
+		t.Fatal(err)
+	}
+	checkBacklog("nacked", 2, t0.Add(2*time.Minute))
+
+	if err := s.SendAcks(ctx, []driver.AckID{received["c"].AckID, received["d"].AckID}); err != nil {
+		t.Fatal(err)
+	}
+	checkBacklog("all acked", 0, time.Time{})
+
+	// Without backoff, a nacked message is available again at once, and still counted.
+	retry, err := newSubscription(ctx, db, "topic", "retry", &SubscriptionOptions{AckDeadline: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert(retry.subscription, "retried", t0)
+	m := receiveOne(ctx, t, retry)
+	if err := retry.SendNacks(ctx, []driver.AckID{m.AckID}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := SubscriptionBacklog(ctx, db, "topic", "retry"); err != nil || got.Messages != 1 || !got.OldestPublishTime.Equal(t0) {
+		t.Errorf("SubscriptionBacklog after a nack without backoff = %+v, %v, want 1 message published at %v", got, err, t0)
+	}
+
+	if got, err := SubscriptionBacklog(ctx, db, "topic", "nosub"); err != nil || got != (Backlog{}) {
+		t.Errorf("SubscriptionBacklog of a subscription that isn't registered = %+v, %v, want an empty backlog", got, err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := SubscriptionBacklog(canceled, db, "topic", "sub"); err == nil || !strings.Contains(err.Error(), "topic/sub") {
+		t.Errorf("SubscriptionBacklog with a canceled context = %v, want an error naming the subscription", err)
 	}
 }
